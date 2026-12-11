@@ -21,10 +21,17 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <math.h>
-#include "../../3rdParty/FreeRTOS/Source/include/FreeRTOS.h"
 #include <stdio.h>
+#include <string.h>
 #include "../../Drivers/BSP/B-L4S5I-IOT01/stm32l4s5i_iot01.h"
 #include "../../Drivers/BSP/B-L4S5I-IOT01/stm32l4s5i_iot01_psensor.h"
+#include "../../Drivers/BSP/B-L4S5I-IOT01/stm32l4s5i_iot01_tsensor.h"
+#include "../../Drivers/BSP/B-L4S5I-IOT01/stm32l4s5i_iot01_hsensor.h"
+#include "../../Drivers/BSP/B-L4S5I-IOT01/stm32l4s5i_iot01_accelero.h"
+#include "../../Drivers/BSP/B-L4S5I-IOT01/stm32l4s5i_iot01_gyro.h"
+#include "../../Drivers/BSP/Components/lsm6dsl/lsm6dsl.h"
+#include "../../Drivers/BSP/Components/lps22hb/lps22hb.h"
+#include "flight_log.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -34,7 +41,20 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define SAMPLE_PERIOD_MS        20u     /* 50 Hz sensor loop                         */
+#define SEA_LEVEL_PRESSURE_HPA  1024.0f /* Houston & Midland average                 */
+#define CAL_SAMPLES             250u    /* 5 s of ground readings to zero altitude   */
+#define PAD_LOG_DIVIDER         50u     /* log 1 of every 50 samples (1 Hz) when idle */
+#define PRINT_DIVIDER           10u     /* live serial print at 5 Hz                 */
+#define ENV_READ_DIVIDER        50u     /* temperature/humidity at 1 Hz (HTS221 ODR) */
+#define PRELAUNCH_SAMPLES       100u    /* keep the last 2 s before launch           */
 
+#define LAUNCH_ACCEL_G          2.5f    /* total acceleration that means "launched"  */
+#define LAUNCH_ACCEL_SAMPLES    3u      /* ...held for 3 samples in a row (60 ms)    */
+#define LAUNCH_ALTITUDE_M       30.0f   /* or climbing above 30 m                    */
+#define APOGEE_DROP_M           5.0f    /* apogee once 5 m below the highest point   */
+#define LANDED_WINDOW_M         2.0f    /* landed if altitude stays within +-2 m...  */
+#define LANDED_TIME_MS          10000u  /* ...for 10 s                               */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -85,7 +105,181 @@ static void MX_USB_OTG_FS_USB_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static FlightRecord prelaunch[PRELAUNCH_SAMPLES]; /* ring buffer of recent pad samples */
+static uint32_t     prelaunch_next;
+static uint32_t     prelaunch_count;
 
+static void serial_print(const char *text)
+{
+  HAL_UART_Transmit(&huart1, (uint8_t *)text, (uint16_t)strlen(text), 100);
+}
+
+static const char *state_name(FlightState s)
+{
+  switch (s) {
+    case FLIGHT_STATE_CALIBRATING: return "CAL";
+    case FLIGHT_STATE_PAD:         return "PAD";
+    case FLIGHT_STATE_BOOST_COAST: return "ASCENT";
+    case FLIGHT_STATE_DESCENT:     return "DESCENT";
+    case FLIGHT_STATE_LANDED:      return "LANDED";
+    default:                       return "?";
+  }
+}
+
+static int16_t clamp_i16(float v)
+{
+  if (v > 32767.0f)  return 32767;
+  if (v < -32768.0f) return -32768;
+  return (int16_t)lrintf(v);
+}
+
+/* Start every sensor, then switch the IMU and barometer to flight settings. */
+static void sensors_init(void)
+{
+  while (BSP_PSENSOR_Init() != PSENSOR_OK);   /* LPS22HB pressure      */
+  while (BSP_TSENSOR_Init() != TSENSOR_OK);   /* HTS221 temperature    */
+  while (BSP_HSENSOR_Init() != HSENSOR_OK);   /* HTS221 humidity       */
+  while (BSP_ACCELERO_Init() != ACCELERO_OK); /* LSM6DSL accelerometer */
+  while (BSP_GYRO_Init() != GYRO_OK);         /* LSM6DSL gyroscope     */
+
+  /* The BSP defaults are +-2 g and 245 dps, which a rocket motor saturates.
+   * Use +-16 g / 2000 dps at 104 Hz. The BSP read functions look up the full
+   * scale from these registers, so their mg / mdps results stay correct. */
+  SENSOR_IO_Write(LSM6DSL_ACC_GYRO_I2C_ADDRESS_LOW, LSM6DSL_ACC_GYRO_CTRL1_XL,
+                  LSM6DSL_ODR_104Hz | LSM6DSL_ACC_FULLSCALE_16G);
+  SENSOR_IO_Write(LSM6DSL_ACC_GYRO_I2C_ADDRESS_LOW, LSM6DSL_ACC_GYRO_CTRL2_G,
+                  LSM6DSL_ODR_104Hz | LSM6DSL_GYRO_FS_2000);
+
+  /* Barometer: BSP default is 25 Hz, raise it to 75 Hz for the 50 Hz loop. */
+  uint8_t ctrl1 = SENSOR_IO_Read(LPS22HB_I2C_ADDRESS, LPS22HB_CTRL_REG1);
+  ctrl1 = (uint8_t)((ctrl1 & (uint8_t)~LPS22HB_ODR_MASK) | 0x50u);
+  SENSOR_IO_Write(LPS22HB_I2C_ADDRESS, LPS22HB_CTRL_REG1, ctrl1);
+}
+
+/* Read the fast sensors into rec and return total acceleration in g. */
+static float read_motion_and_pressure(FlightRecord *rec, float *raw_altitude)
+{
+  int16_t accel_mg[3];
+  float   gyro_mdps[3];
+
+  rec->pressure_hpa = BSP_PSENSOR_ReadPressure();
+  *raw_altitude = 44330.0f *
+      (1.0f - powf(rec->pressure_hpa / SEA_LEVEL_PRESSURE_HPA, 1.0f / 5.255f));
+
+  BSP_ACCELERO_AccGetXYZ(accel_mg);
+  BSP_GYRO_GetXYZ(gyro_mdps);
+
+  float sum_sq = 0.0f;
+  for (int axis = 0; axis < 3; ++axis) {
+    rec->accel_mg[axis]     = accel_mg[axis];
+    rec->gyro_dps_x10[axis] = clamp_i16(gyro_mdps[axis] / 100.0f);
+    float g = accel_mg[axis] / 1000.0f;
+    sum_sq += g * g;
+  }
+  return sqrtf(sum_sq);
+}
+
+static void prelaunch_push(const FlightRecord *rec)
+{
+  prelaunch[prelaunch_next] = *rec;
+  prelaunch_next = (prelaunch_next + 1u) % PRELAUNCH_SAMPLES;
+  if (prelaunch_count < PRELAUNCH_SAMPLES) {
+    prelaunch_count++;
+  }
+}
+
+/* Write the buffered pre-launch samples, oldest first. */
+static void prelaunch_save(void)
+{
+  uint32_t start = (prelaunch_next + PRELAUNCH_SAMPLES - prelaunch_count) % PRELAUNCH_SAMPLES;
+  for (uint32_t i = 0; i < prelaunch_count; ++i) {
+    FlightLog_Append(&prelaunch[(start + i) % PRELAUNCH_SAMPLES]);
+  }
+  prelaunch_count = 0;
+}
+
+static void print_status(FlightState state)
+{
+  char line[128];
+  uint32_t used = FlightLog_RecordCount();
+  uint32_t cap  = FlightLog_CapacityRecords();
+  snprintf(line, sizeof line,
+           "Log: %lu of %lu records (%lu%%), state %s, boot %u\r\n",
+           (unsigned long)used, (unsigned long)cap,
+           (unsigned long)((used * 100u) / cap), state_name(state),
+           (unsigned)FlightLog_NextBootCount());
+  serial_print(line);
+}
+
+static void print_help(void)
+{
+  serial_print("\r\nCommands: d = dump log as CSV, e = erase log, "
+               "s = status, h = help\r\n"
+               "(dump and erase are refused during flight)\r\n");
+}
+
+/* Return the next byte typed in the serial terminal, or -1 if none. */
+static int serial_getc(void)
+{
+  if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_ORE)) {
+    __HAL_UART_CLEAR_FLAG(&huart1, UART_CLEAR_OREF);
+  }
+  if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_RXNE)) {
+    return (int)(huart1.Instance->RDR & 0xFFu);
+  }
+  return -1;
+}
+
+/* Handle one serial command. Returns true if the sample timer should restart
+ * (dump and erase block for a while). */
+static bool handle_command(FlightState state)
+{
+  int c = serial_getc();
+  if (c < 0) {
+    return false;
+  }
+
+  bool in_flight = (state == FLIGHT_STATE_BOOST_COAST || state == FLIGHT_STATE_DESCENT);
+
+  switch (c) {
+    case 'd':
+    case 'D':
+      if (in_flight) { serial_print("Refused: in flight\r\n"); return false; }
+      FlightLog_DumpCsv(&huart1);
+      return true;
+
+    case 'e':
+    case 'E': {
+      if (in_flight) { serial_print("Refused: in flight\r\n"); return false; }
+      serial_print("Erase ALL logged flight data? Press Y within 10 s to confirm.\r\n");
+      uint32_t t0 = HAL_GetTick();
+      int answer = -1;
+      while (answer < 0 && HAL_GetTick() - t0 < 10000u) {
+        answer = serial_getc();
+      }
+      if (answer == 'Y' || answer == 'y') {
+        FlightLog_EraseAll(&huart1);
+      } else {
+        serial_print("Erase cancelled\r\n");
+      }
+      return true;
+    }
+
+    case 's':
+    case 'S':
+      print_status(state);
+      return false;
+
+    case 'h':
+    case 'H':
+    case '?':
+      print_help();
+      return false;
+
+    default:
+      return false;
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -132,43 +326,147 @@ int main(void)
   MX_USART3_UART_Init();
   MX_USB_OTG_FS_USB_Init();
   /* USER CODE BEGIN 2 */
-  char msg[100];
-  float sea_level_pressure = 1024; // Houston & Midland average hpa
-  float altitude_offset_calibration = 0; // calibrate alt
-  while(BSP_PSENSOR_Init()!=PSENSOR_OK); // keep init until ok
-  int alt_cal_flag = 0;
-  int calibrated = 0;
+  char msg[200];
+
+  serial_print("\r\nA(D)HD flight computer starting\r\n");
+  sensors_init();
+
+  /* The flash driver sets up OCTOSPI1 itself (it re-runs the init that
+   * MX_OCTOSPI1_Init did, with settings for the MX25R6435F chip). */
+  bool log_ok = FlightLog_Init();
+  serial_print(log_ok ? "Flash log ready\r\n" : "Flash log FAILED to start, not logging\r\n");
+  const uint8_t boot_count = FlightLog_NextBootCount();
+  print_status(FLIGHT_STATE_CALIBRATING);
+  print_help();
+
+  FlightState state = FLIGHT_STATE_CALIBRATING;
+  float    ground_offset_m = 0.0f;   /* averaged raw altitude of the launch site */
+  uint32_t cal_count = 0;
+  uint32_t sample_count = 0;
+  uint32_t launch_accel_count = 0;
+  float    max_altitude_m = 0.0f;
+  float    landed_ref_m = 0.0f;
+  uint32_t landed_ref_ms = 0;
+  int16_t  temp_c_x100 = 0;
+  uint16_t humidity_x10 = 0;
+  uint32_t next_sample_ms = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-	  float pressure_hpa_val = BSP_PSENSOR_ReadPressure(); //read pressure data
+    if (handle_command(state)) {
+      next_sample_ms = HAL_GetTick();   /* dump/erase took a while: restart timing */
+    }
 
-	  float raw_altitude = 44330.0f *
-	      (1.0f - powf(pressure_hpa_val / sea_level_pressure, 1.0f / 5.255f));
+    /* Run the sensor step every SAMPLE_PERIOD_MS without drifting. */
+    uint32_t now = HAL_GetTick();
+    if ((int32_t)(now - next_sample_ms) < 0) {
+      continue;
+    }
+    next_sample_ms += SAMPLE_PERIOD_MS;
+    if ((int32_t)(now - next_sample_ms) > (int32_t)SAMPLE_PERIOD_MS) {
+      next_sample_ms = now + SAMPLE_PERIOD_MS;   /* fell behind: skip, don't burst */
+    }
+    sample_count++;
 
-	  if (alt_cal_flag < 100) { // Using first 100 values - 20 seconds at 5Hz
-	      altitude_offset_calibration += raw_altitude;
-	      alt_cal_flag++;
+    /* ---- read sensors ---- */
+    FlightRecord rec;
+    memset(&rec, 0, sizeof rec);
+    float raw_altitude;
+    float accel_g = read_motion_and_pressure(&rec, &raw_altitude);
 
-	      if (alt_cal_flag == 100) {
-	          altitude_offset_calibration /= 100.0f;
-	          calibrated = 1;
-	      }
-	  }
+    if (sample_count % ENV_READ_DIVIDER == 1u) {   /* HTS221 updates at 1 Hz */
+      temp_c_x100  = clamp_i16(BSP_TSENSOR_ReadTemp() * 100.0f);
+      humidity_x10 = (uint16_t)clamp_i16(BSP_HSENSOR_ReadHumidity() * 10.0f);
+    }
+    rec.time_ms      = now;
+    rec.temp_c_x100  = temp_c_x100;
+    rec.humidity_x10 = humidity_x10;
+    rec.boot_count   = boot_count;
 
-	  if (calibrated) {
-	      float altitude_val = raw_altitude - altitude_offset_calibration;
-	      int len = snprintf(msg, sizeof(msg), "Altitude: %.2f m\r\n", altitude_val);
+    /* ---- zero the altitude at the launch site ---- */
+    if (state == FLIGHT_STATE_CALIBRATING) {
+      ground_offset_m += raw_altitude;
+      if (++cal_count == CAL_SAMPLES) {
+        ground_offset_m /= (float)CAL_SAMPLES;
+        state = FLIGHT_STATE_PAD;
+        serial_print("Altitude zeroed, waiting for launch\r\n");
+      }
+      continue;   /* nothing useful to log until altitude is zeroed */
+    }
 
-	      if (len > 0) {
-	          HAL_UART_Transmit(&huart1, (uint8_t *)msg, (uint16_t)len, HAL_MAX_DELAY);
-	      }
-	  }
+    float altitude_m = raw_altitude - ground_offset_m;
+    rec.altitude_m = altitude_m;
 
-	  HAL_Delay(200);
+    /* ---- flight state machine ---- */
+    switch (state) {
+      case FLIGHT_STATE_PAD:
+      case FLIGHT_STATE_LANDED:
+        launch_accel_count = (accel_g > LAUNCH_ACCEL_G) ? launch_accel_count + 1u : 0u;
+        if (state == FLIGHT_STATE_PAD &&
+            (launch_accel_count >= LAUNCH_ACCEL_SAMPLES || altitude_m > LAUNCH_ALTITUDE_M)) {
+          state = FLIGHT_STATE_BOOST_COAST;
+          max_altitude_m = altitude_m;
+          prelaunch_save();               /* keep the 2 s before liftoff */
+          serial_print("LAUNCH detected\r\n");
+        } else {
+          rec.state = (uint8_t)state;
+          prelaunch_push(&rec);
+          if (sample_count % PAD_LOG_DIVIDER == 0u) {
+            FlightLog_Append(&rec);       /* 1 Hz while waiting */
+          }
+        }
+        break;
+
+      case FLIGHT_STATE_BOOST_COAST:
+        if (altitude_m > max_altitude_m) {
+          max_altitude_m = altitude_m;
+        } else if (altitude_m < max_altitude_m - APOGEE_DROP_M) {
+          state = FLIGHT_STATE_DESCENT;
+          landed_ref_m = altitude_m;
+          landed_ref_ms = now;
+          snprintf(msg, sizeof msg, "APOGEE detected, max altitude %.1f m\r\n", max_altitude_m);
+          serial_print(msg);
+        }
+        break;
+
+      case FLIGHT_STATE_DESCENT:
+        if (fabsf(altitude_m - landed_ref_m) > LANDED_WINDOW_M) {
+          landed_ref_m = altitude_m;      /* still moving: restart the 10 s window */
+          landed_ref_ms = now;
+        } else if (now - landed_ref_ms >= LANDED_TIME_MS) {
+          state = FLIGHT_STATE_LANDED;
+          FlightLog_Flush();
+          serial_print("LANDED, logging slowed to 1 Hz\r\n");
+        }
+        break;
+
+      default:
+        break;
+    }
+
+    /* In flight every sample is logged (50 Hz). */
+    if (state == FLIGHT_STATE_BOOST_COAST || state == FLIGHT_STATE_DESCENT) {
+      rec.state = (uint8_t)state;
+      FlightLog_Append(&rec);
+    }
+
+    /* ---- live readout for the serial terminal ----
+     * A line takes ~13 ms at 115200 baud, so in flight print only once a
+     * second to keep the 50 Hz logging on time. */
+    bool flying = (state == FLIGHT_STATE_BOOST_COAST || state == FLIGHT_STATE_DESCENT);
+    if (sample_count % (flying ? PAD_LOG_DIVIDER : PRINT_DIVIDER) == 0u) {
+      snprintf(msg, sizeof msg,
+               "%s Alt %.2f m | P %.2f hPa | T %.2f C | "
+               "Acc %.2f %.2f %.2f g | Gyro %.1f %.1f %.1f dps | log %lu\r\n",
+               state_name(state), altitude_m, rec.pressure_hpa, temp_c_x100 / 100.0f,
+               rec.accel_mg[0] / 1000.0f, rec.accel_mg[1] / 1000.0f, rec.accel_mg[2] / 1000.0f,
+               rec.gyro_dps_x10[0] / 10.0f, rec.gyro_dps_x10[1] / 10.0f, rec.gyro_dps_x10[2] / 10.0f,
+               (unsigned long)FlightLog_RecordCount());
+      serial_print(msg);
+    }
     /* USER CODE END WHILE */
     /* USER CODE BEGIN 3 */
   }
