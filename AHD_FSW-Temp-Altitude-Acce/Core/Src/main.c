@@ -1537,6 +1537,10 @@ static void TelemetryRead(void *parameter) {
 	float altitude_val = 0.0f;
 
 	TickType_t next_print = xTaskGetTickCount();
+	TickType_t next_storage = xTaskGetTickCount();
+
+	const TickType_t print_interval = pdMS_TO_TICKS(200); // Rate of printing data
+	const TickType_t storage_interval = pdMS_TO_TICKS(1000); // Rate of storing data to flash memory
 
 	ImuSample sample;
 
@@ -1655,11 +1659,16 @@ static void TelemetryRead(void *parameter) {
 			record.magnitude_g = sample.magnitude_g;
 		}
 
-		/* Send the complete record to the storage queue */
-		if (xQueueSend(storage_queue, &record, 0) != pdPASS) {
-			taskENTER_CRITICAL();
-			storage_drops++;
-			taskEXIT_CRITICAL();
+		/* Save a complete sensor record once per storage interval */
+		if ((int32_t) (xTaskGetTickCount() - next_storage) >= 0) {
+
+			if (xQueueSend(storage_queue, &record, 0) != pdPASS) {
+				taskENTER_CRITICAL();
+				storage_drops++;
+				taskEXIT_CRITICAL();
+			}
+
+			next_storage += storage_interval;
 		}
 
 		/*=====================================
@@ -1685,8 +1694,8 @@ static void TelemetryRead(void *parameter) {
 			}
 		}
 
-		/* Maintain a consistent 5 Hz output rate */
-		vTaskDelayUntil(&next_print, pdMS_TO_TICKS(200));
+		/* Maintain a consistent 5 Hz telemetry output rate */
+		vTaskDelayUntil(&next_print, print_interval);
 	}
 }
 
