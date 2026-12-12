@@ -1,0 +1,5 @@
+../Core/Src/flash_reader.c:7:13:FlashReader_Send	2
+../Core/Src/flash_reader.c:18:13:FlashReader_SlotErased	3
+../Core/Src/flash_reader.c:31:10:FlashReader_Count	4
+../Core/Src/flash_reader.c:55:6:FlashReader_ReadAll	5
+../Core/Src/flash_reader.c:116:6:FlashReader_PrintStatus	5
